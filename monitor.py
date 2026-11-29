@@ -1,6 +1,6 @@
-import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 
 PAGE_URL = "https://realt.by/grodno-region/sale/flats/?sortType=createdAt&page=1"
-STATE_PATH = Path(__file__).with_name("seen_ids.json")
+STATE_PATH = Path(__file__).with_name("seen_ids.db")
 OBJECT_PATH = re.compile(r"/sale-flats/object/(\d+)/")
 METADATA_CLASSES = {"text-caption", "text-basic", "flex", "justify-between"}
 
@@ -58,8 +58,15 @@ def find_listing_type(link, listing_id: str) -> str | None:
     return None
 
 
-def load_state() -> dict:
-    return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+def load_state() -> set[str]:
+    with sqlite3.connect(STATE_PATH) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY)")
+        return {row[0] for row in connection.execute("SELECT id FROM seen")}
+
+
+def save_state(listing_ids: list[str]) -> None:
+    with sqlite3.connect(STATE_PATH) as connection:
+        connection.executemany("INSERT OR IGNORE INTO seen (id) VALUES (?)", [(i,) for i in listing_ids])
 
 
 def send_telegram_message(listing_id: str, url: str) -> None:
@@ -86,22 +93,20 @@ def main() -> None:
     )
     response.raise_for_status()
     contact_listings, page_ids = parse_page(response.text)
-    state = load_state()
+    previous_ids = load_state()
 
-    if not state["initialized"]:
-        state = {"initialized": True, "ids": sorted(page_ids)}
-        STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not previous_ids:
+        save_state(sorted(page_ids))
         print(f"Initial scan complete; recorded {len(page_ids)} listings without notifications")
         return
 
-    previous_ids = set(state["ids"])
     new_contact_ids = sorted(set(contact_listings) - previous_ids)
     for listing_id in new_contact_ids:
         send_telegram_message(listing_id, contact_listings[listing_id])
         print(f"Sent listing {listing_id}")
 
-    next_state = {"initialized": True, "ids": sorted(page_ids)}
-    STATE_PATH.write_text(json.dumps(next_state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if new_contact_ids:
+        save_state(new_contact_ids)
     print(f"Scan complete; sent {len(new_contact_ids)} notification(s)")
 
 
