@@ -27,8 +27,7 @@ def parse_page(html: str) -> tuple[dict[str, str], set[str]]:
         listing_id = match.group(1)
         page_ids.add(listing_id)
         listing_type = find_listing_type(link, listing_id)
-        if listing_type == "Контактное лицо":
-            contact_listings[listing_id] = urljoin(PAGE_URL, link["href"])
+        contact_listings[listing_id] = urljoin(PAGE_URL, link["href"])
 
     if not page_ids:
         raise ValueError("No listings found; the page structure may have changed")

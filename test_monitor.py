@@ -21,7 +21,13 @@ class ParsePageTests(unittest.TestCase):
 
         contacts, page_ids = parse_page(html)
 
-        self.assertEqual(contacts, {"123": "https://realt.by/grodno-region/sale-flats/object/123/"})
+        self.assertEqual(
+            contacts,
+            {
+                "123": "https://realt.by/grodno-region/sale-flats/object/123/",
+                "456": "https://realt.by/grodno-region/sale-flats/object/456/",
+            },
+        )
         self.assertEqual(page_ids, {"123", "456"})
 
     def test_fails_when_page_contains_no_listing_links(self):
