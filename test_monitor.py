@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import monitor
-from monitor import parse_page
+from sources import realt
+from sources.realt import parse_page
 
 
 def listing_html(listing_id: str, listing_type: str, price: int, currency: int, rate: float = 3) -> str:
@@ -55,7 +56,7 @@ class MainTests(unittest.TestCase):
         self.page = ""
         self.sent = []
         httpx_get = mock.patch.object(
-            monitor.httpx,
+            realt.httpx,
             "get",
             side_effect=lambda *args, **kwargs: SimpleNamespace(text=self.page, raise_for_status=lambda: None),
         )
