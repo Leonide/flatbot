@@ -1,9 +1,12 @@
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import httpx
 
 import monitor
 from sources import realt
@@ -67,6 +70,7 @@ class MainTests(unittest.TestCase):
             mock.patch.object(monitor, "STATE_PATH", Path(tempfile.mkdtemp()) / "seen.db"),
             httpx_get,
             send_message,
+            mock.patch.object(monitor, "refresh_subscribers", lambda: None),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -132,6 +136,91 @@ class MainTests(unittest.TestCase):
             self.sent,
             ["Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $"],
         )
+
+
+class SubscribersTests(unittest.TestCase):
+    def setUp(self) -> None:
+        for patcher in (
+            mock.patch.object(monitor, "STATE_PATH", Path(tempfile.mkdtemp()) / "seen.db"),
+            mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-token"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("CREATE TABLE users (chat_id INTEGER PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1)")
+            connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+
+    def table_rows(self, query: str) -> list[tuple]:
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            return connection.execute(query).fetchall()
+
+    def test_legacy_chat_id_is_migrated_into_users(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, price TEXT, price_usd TEXT)")
+            connection.execute("PRAGMA user_version = 2")
+
+        with mock.patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "42"}):
+            monitor.load_state()
+
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(42, 1)])
+        self.assertEqual(self.table_rows("PRAGMA user_version"), [(3,)])
+
+    def test_start_registers_subscriber_and_confirms_once(self):
+        start_update = {"update_id": 10, "message": {"text": "/start", "chat": {"id": 777}}}
+        get_calls = []
+
+        def fake_get(url, params=None, timeout=None):
+            get_calls.append(params)
+            result = [start_update] if len(get_calls) == 1 else []
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": result})
+
+        post = mock.Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True}))
+        with mock.patch.object(monitor.httpx, "get", side_effect=fake_get), mock.patch.object(monitor.httpx, "post", post):
+            monitor.refresh_subscribers()
+            monitor.refresh_subscribers()
+
+        self.assertEqual(get_calls[1]["offset"], 11)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.kwargs["json"]["chat_id"], 777)
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(777, 1)])
+        self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("10",)])
+
+    def test_non_start_messages_are_ignored(self):
+        update = {"update_id": 5, "message": {"text": "привет", "chat": {"id": 555}}}
+        get = mock.patch.object(
+            monitor.httpx,
+            "get",
+            return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": [update]}),
+        )
+        post = mock.patch.object(monitor.httpx, "post")
+        with get, post:
+            monitor.refresh_subscribers()
+
+        self.assertEqual(self.table_rows("SELECT chat_id FROM users"), [])
+        self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("5",)])
+
+    def test_broadcast_skips_inactive_and_deactivates_blocked(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.executemany("INSERT INTO users VALUES (?, ?)", [(1, 1), (2, 0), (3, 1)])
+
+        def fake_post(url, json=None, timeout=None):
+            if json["chat_id"] == 3:
+                raise httpx.HTTPStatusError(
+                    "blocked", request=mock.Mock(), response=mock.Mock(status_code=403)
+                )
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True})
+
+        post = mock.Mock(side_effect=fake_post)
+        with mock.patch.object(monitor.httpx, "post", post):
+            monitor.send_telegram_message("123", "Тест")
+
+        sent_to = [call.kwargs["json"]["chat_id"] for call in post.call_args_list]
+        self.assertEqual(sent_to, [1, 3])
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users ORDER BY chat_id"), [(1, 1), (2, 0), (3, 0)])
+
+    def test_send_with_no_subscribers_raises(self):
+        with self.assertRaises(RuntimeError):
+            monitor.send_telegram_message("123", "Тест")
 
 
 if __name__ == "__main__":

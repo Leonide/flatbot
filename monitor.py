@@ -22,6 +22,14 @@ def load_state() -> tuple[dict[str, tuple[str, str] | None], bool]:
             # IDs stored before 2026-12-04 had no source prefix; every existing row is realt
             connection.execute("UPDATE seen SET id = 'realt:' || id WHERE id NOT LIKE '%:%'")
             connection.execute("PRAGMA user_version = 2")
+        if version < 3:
+            # subscribers replace the single TELEGRAM_CHAT_ID; meta stores the getUpdates offset
+            connection.execute("CREATE TABLE IF NOT EXISTS users (chat_id INTEGER PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1)")
+            connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            legacy_chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+            if legacy_chat_id:
+                connection.execute("INSERT OR IGNORE INTO users (chat_id) VALUES (?)", (int(legacy_chat_id),))
+            connection.execute("PRAGMA user_version = 3")
         columns = {row[1] for row in connection.execute("PRAGMA table_info(seen)")}
         ids = dict.fromkeys(row[0] for row in connection.execute("SELECT id FROM seen"))
         if "price" not in columns:
@@ -47,15 +55,10 @@ def save_state(prices: dict[str, tuple[str, str] | None]) -> None:
             "INSERT INTO seen (id, price, price_usd) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET price = excluded.price, price_usd = excluded.price_usd",
             [(listing_id, *(price or (None, None))) for listing_id, price in prices.items()],
         )
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute("PRAGMA user_version = 3")
 
 
-def send_telegram_message(listing_id: str, text: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        raise RuntimeError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
-
+def send_message(token: str, chat_id: int, text: str) -> None:
     response = httpx.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
         json={"chat_id": chat_id, "text": text},
@@ -63,10 +66,63 @@ def send_telegram_message(listing_id: str, text: str) -> None:
     )
     response.raise_for_status()
     if not response.json().get("ok"):
-        raise RuntimeError(f"Telegram rejected listing {listing_id}")
+        raise RuntimeError(f"Telegram rejected message to chat {chat_id}")
+
+
+def send_telegram_message(listing_id: str, text: str) -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN")
+
+    with sqlite3.connect(STATE_PATH) as connection:
+        chat_ids = [row[0] for row in connection.execute("SELECT chat_id FROM users WHERE active = 1 ORDER BY chat_id")]
+    if not chat_ids:
+        raise RuntimeError("No subscribers in users table")
+
+    for chat_id in chat_ids:
+        try:
+            send_message(token, chat_id, text)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code in (400, 403):
+                # user blocked the bot or the chat is gone; stop notifying them
+                with sqlite3.connect(STATE_PATH) as connection:
+                    connection.execute("UPDATE users SET active = 0 WHERE chat_id = ?", (chat_id,))
+                continue
+            raise
+
+
+def refresh_subscribers() -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN")
+
+    with sqlite3.connect(STATE_PATH) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS users (chat_id INTEGER PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1)")
+        connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        params = {"limit": 100, "allowed_updates": '["message"]'}
+        offset = connection.execute("SELECT value FROM meta WHERE key = 'update_offset'").fetchone()
+        if offset:
+            params["offset"] = int(offset[0]) + 1
+        response = httpx.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=20)
+        response.raise_for_status()
+        max_update_id = None
+        for update in response.json().get("result", []):
+            max_update_id = max(max_update_id or 0, update["update_id"])
+            message = update.get("message") or {}
+            if message.get("text", "").split("@")[0] != "/start":
+                continue
+            cursor = connection.execute("INSERT OR IGNORE INTO users (chat_id) VALUES (?)", (message["chat"]["id"],))
+            if cursor.rowcount:
+                send_message(token, message["chat"]["id"], "✅ Подписка оформлена. Буду присылать новые объявления и изменения цен.")
+        if max_update_id is not None:
+            connection.execute(
+                "INSERT INTO meta (key, value) VALUES ('update_offset', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(max_update_id),),
+            )
 
 
 def main() -> None:
+    refresh_subscribers()
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
     for source in SOURCES:
