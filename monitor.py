@@ -10,18 +10,23 @@ from sources import realt
 
 
 STATE_PATH = Path(__file__).with_name("seen_ids.db")
-# Each source is a module with fetch_listings() returning (listing URLs by ID, prices by ID)
+# Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID)
 SOURCES = [realt]
 
 
 def load_state() -> tuple[dict[str, tuple[str, str] | None], bool]:
     with sqlite3.connect(STATE_PATH) as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, price TEXT)")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version < 2:
+            # IDs stored before 2026-12-04 had no source prefix; every existing row is realt
+            connection.execute("UPDATE seen SET id = 'realt:' || id WHERE id NOT LIKE '%:%'")
+            connection.execute("PRAGMA user_version = 2")
         columns = {row[1] for row in connection.execute("PRAGMA table_info(seen)")}
         ids = dict.fromkeys(row[0] for row in connection.execute("SELECT id FROM seen"))
         if "price" not in columns:
             return ids, False
-        if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if version < 1:
             return ids, True  # prices recorded before 2026-12-01 were BYN amounts labelled "$"
         return {
             listing_id: (price, dollars) if dollars is not None else None
@@ -42,7 +47,7 @@ def save_state(prices: dict[str, tuple[str, str] | None]) -> None:
             "INSERT INTO seen (id, price, price_usd) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET price = excluded.price, price_usd = excluded.price_usd",
             [(listing_id, *(price or (None, None))) for listing_id, price in prices.items()],
         )
-        connection.execute("PRAGMA user_version = 1")
+        connection.execute("PRAGMA user_version = 2")
 
 
 def send_telegram_message(listing_id: str, text: str) -> None:
@@ -66,8 +71,8 @@ def main() -> None:
     prices: dict[str, tuple[str, str]] = {}
     for source in SOURCES:
         source_listings, source_prices = source.fetch_listings()
-        contact_listings.update(source_listings)
-        prices.update(source_prices)
+        contact_listings.update({f"{source.PREFIX}:{listing_id}": url for listing_id, url in source_listings.items()})
+        prices.update({f"{source.PREFIX}:{listing_id}": price for listing_id, price in source_prices.items()})
 
     previous_prices, has_prices = load_state()
 

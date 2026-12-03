@@ -118,6 +118,21 @@ class MainTests(unittest.TestCase):
             ["Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $"],
         )
 
+    def test_ids_stored_without_prefix_are_migrated(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, price TEXT, price_usd TEXT)")
+            connection.execute("INSERT INTO seen VALUES ('123', '78 000 $', '78 000 $')")
+            connection.execute("PRAGMA user_version = 1")
+        self.run_main(listing_html("123", "Агентство", 78000, 840))
+
+        self.assertEqual(self.sent, [])
+
+        self.run_main(listing_html("123", "Агентство", 75000, 840))
+        self.assertEqual(
+            self.sent,
+            ["Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

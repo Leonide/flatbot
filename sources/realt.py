@@ -7,6 +7,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 
+PREFIX = "realt"
 PAGE_URL = "https://realt.by/grodno-region/sale/flats/?sortType=createdAt&page=1"
 PAGE_URLS = [PAGE_URL.replace("page=1", f"page={page}") for page in range(1, 6)]
 OBJECT_PATH = re.compile(r"/sale-flats/object/(\d+)/")
