@@ -218,6 +218,47 @@ class SubscribersTests(unittest.TestCase):
         self.assertEqual(sent_to, [1, 3])
         self.assertEqual(self.table_rows("SELECT chat_id, active FROM users ORDER BY chat_id"), [(1, 1), (2, 0), (3, 0)])
 
+    def test_stop_unsubscribes_and_allows_resubscribing(self):
+        updates = [
+            {"update_id": 1, "message": {"text": "/start", "chat": {"id": 777}}},
+            {"update_id": 2, "message": {"text": "/stop", "chat": {"id": 777}}},
+            {"update_id": 3, "message": {"text": "/start", "chat": {"id": 777}}},
+        ]
+        get = mock.patch.object(
+            monitor.httpx,
+            "get",
+            return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": updates}),
+        )
+        post = mock.Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True}))
+        with get, mock.patch.object(monitor.httpx, "post", post):
+            monitor.refresh_subscribers()
+
+        texts = [call.kwargs["json"]["text"] for call in post.call_args_list]
+        self.assertEqual(
+            texts,
+            [
+                "✅ Подписка оформлена. Буду присылать новые объявления и изменения цен.",
+                "Подписка отменена.",
+                "✅ Подписка оформлена. Буду присылать новые объявления и изменения цен.",
+            ],
+        )
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(777, 1)])
+        self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("3",)])
+
+    def test_stop_from_unknown_chat_is_silent(self):
+        update = {"update_id": 5, "message": {"text": "/stop", "chat": {"id": 999}}}
+        get = mock.patch.object(
+            monitor.httpx,
+            "get",
+            return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": [update]}),
+        )
+        with get, mock.patch.object(monitor.httpx, "post") as post:
+            monitor.refresh_subscribers()
+
+        post.assert_not_called()
+        self.assertEqual(self.table_rows("SELECT chat_id FROM users"), [])
+        self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("5",)])
+
     def test_send_with_no_subscribers_raises(self):
         with self.assertRaises(RuntimeError):
             monitor.send_telegram_message("123", "Тест")

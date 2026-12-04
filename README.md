@@ -8,7 +8,7 @@ Every 20 minutes, GitHub Actions checks the five newest pages of Realt apartment
 2. Push this repository to GitHub. In **Settings → Secrets and variables → Actions**, add a repository secret named `TELEGRAM_BOT_TOKEN`.
 3. In **Settings → Actions → General**, allow workflows to have read and write permissions for the repository. The workflow needs this to commit `seen_ids.db`.
 4. In **Actions**, run **Monitor Realt listings** once with **Run workflow**. The first run records the current listings without sending old listings. New listings and price changes will be sent on later runs.
-5. To receive notifications, open the bot and send it `/start`. The next scheduled run registers you as a subscriber and the bot replies with a confirmation; anyone else can subscribe the same way.
+5. To receive notifications, open the bot and send it `/start`. The next scheduled run registers you as a subscriber and the bot replies with a confirmation; anyone else can subscribe the same way. To unsubscribe, send `/stop`.
 
 If the repository previously used a single `TELEGRAM_CHAT_ID` secret, the first run after upgrading copies that chat ID into the `users` table automatically. Once you see it there (in the committed `seen_ids.db`), the `TELEGRAM_CHAT_ID` secret and its line in the workflow can be removed.
 

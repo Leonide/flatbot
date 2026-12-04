@@ -109,7 +109,13 @@ def refresh_subscribers() -> None:
         for update in response.json().get("result", []):
             max_update_id = max(max_update_id or 0, update["update_id"])
             message = update.get("message") or {}
-            if message.get("text", "").split("@")[0] != "/start":
+            command = message.get("text", "").split("@")[0]
+            if command == "/stop":
+                cursor = connection.execute("DELETE FROM users WHERE chat_id = ?", (message["chat"]["id"],))
+                if cursor.rowcount:
+                    send_message(token, message["chat"]["id"], "Подписка отменена.")
+                continue
+            if command != "/start":
                 continue
             cursor = connection.execute("INSERT OR IGNORE INTO users (chat_id) VALUES (?)", (message["chat"]["id"],))
             if cursor.rowcount:
