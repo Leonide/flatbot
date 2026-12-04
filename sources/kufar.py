@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import json
+import re
+from html import unescape
+from urllib.parse import urljoin
+
+import httpx
+
+
+PREFIX = "kufar"
+PAGE_URL = "https://re.kufar.by/l/grodno/kupit/kvartiru?cur=USD"
+PAGES = 5  # the feed is ordered by publication date; five pages of 30 ads cover about a day
+NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
+NEXT_LINK = re.compile(r'<a [^>]*data-testid="realty-pagination-next-link" href="([^"]+)"')
+CURRENCIES = {"USD": ("price_usd", "$"), "BYR": ("price_byn", "Br")}
+
+
+def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], str | None]:
+    """Listings, prices, and the URL of the next page, which is None on the last one.
+
+    The server embeds the feed in the page's __NEXT_DATA__ JSON. Pages are
+    cursor-based, so each page names the next one. listing.vip is skipped: it is
+    a rotating block of promoted ads that may be weeks old and must not pass for
+    new listings.
+    """
+    match = NEXT_DATA.search(html)
+    ads = json.loads(match.group(1))["props"]["initialState"]["listing"]["ads"] if match else []
+    if not ads:
+        raise ValueError("No listings found; the page structure may have changed")
+
+    contact_listings: dict[str, str] = {}
+    prices: dict[str, tuple[str, str]] = {}
+    for ad in ads:
+        listing_id = str(ad["ad_id"])
+        contact_listings[listing_id] = ad["ad_link"]
+        price = parse_price(ad)
+        if price is not None:
+            prices[listing_id] = price
+
+    next_link = NEXT_LINK.search(html)
+    next_page = urljoin(PAGE_URL, unescape(next_link.group(1))) if next_link else None
+    return contact_listings, prices, next_page
+
+
+def parse_price(ad: dict) -> tuple[str, str] | None:
+    """The ad's price as (original, US dollars); None when it cannot be read.
+
+    Kufar stores both amounts in minor units (hundredths) next to the seller's
+    currency, labelled BYR for Belarusian rubles; the other amount is the site's
+    conversion, which follows the exchange rate. So only the original is stable,
+    only it is compared, and a ruble price is shown as approximate dollars.
+    """
+    field, symbol = CURRENCIES.get(ad["currency"], (None, None))
+    original, usd = ad.get(field), ad.get("price_usd")
+    if not (isinstance(original, str) and original.isdigit() and isinstance(usd, str) and usd.isdigit()):
+        return None
+
+    original = format_price(original, symbol)
+    dollars = original
+    if ad["currency"] != "USD":
+        dollars = f"≈ {(int(usd) + 50) // 100:,} $".replace(",", " ")
+    return original, dollars
+
+
+def format_price(minor: str, symbol: str) -> str:
+    whole, cents = divmod(int(minor), 100)
+    return f"{whole:,}".replace(",", " ") + (f",{cents:02d}" if cents else "") + f" {symbol}"
+
+
+def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    contact_listings: dict[str, str] = {}
+    prices: dict[str, tuple[str, str]] = {}
+    url: str | None = PAGE_URL
+    for _ in range(PAGES):
+        response = httpx.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; Flatbot/1.0)"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        page_listings, page_prices, url = parse_page(response.text)
+        contact_listings.update(page_listings)
+        prices.update(page_prices)
+        if url is None:
+            break
+    return contact_listings, prices

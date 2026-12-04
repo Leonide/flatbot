@@ -6,12 +6,12 @@ from pathlib import Path
 
 import httpx
 
-from sources import realt
+from sources import kufar, realt
 
 
 STATE_PATH = Path(__file__).with_name("seen_ids.db")
 # Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID)
-SOURCES = [realt]
+SOURCES = [realt, kufar]
 
 
 def load_state() -> tuple[dict[str, tuple[str, str] | None], bool]:
@@ -158,6 +158,14 @@ def main() -> None:
         save_state({listing_id: prices.get(listing_id) for listing_id in contact_listings})
         print(f"Initial scan complete; recorded {len(contact_listings)} listings without notifications")
         return
+
+    # a source tracked for the first time would report its whole feed as new; it is recorded like the initial scan
+    new_sources = {i.partition(":")[0] for i in contact_listings} - {i.partition(":")[0] for i in previous_prices}
+    first_scan = {listing_id: prices.get(listing_id) for listing_id in contact_listings if listing_id.partition(":")[0] in new_sources}
+    if first_scan:
+        save_state(first_scan)
+        previous_prices.update(first_scan)
+        print(f"Initial scan complete for {', '.join(sorted(new_sources))}; recorded {len(first_scan)} listings without notifications")
 
     new_contact_ids = sorted(set(contact_listings) - set(previous_prices))
     for listing_id in new_contact_ids:

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -9,7 +10,7 @@ from unittest import mock
 import httpx
 
 import monitor
-from sources import realt
+from sources import kufar, realt
 from sources.realt import parse_page
 
 
@@ -34,6 +35,25 @@ def listing_html(listing_id: str, listing_type: str, price: int, currency: int, 
     """
 
 
+def kufar_ad(listing_id: int, currency: str, price_usd: str, price_byn: str) -> dict:
+    return {
+        "ad_id": listing_id,
+        "ad_link": f"https://re.kufar.by/vi/{listing_id}",
+        "currency": currency,
+        "price_usd": price_usd,
+        "price_byn": price_byn,
+    }
+
+
+def kufar_page(*ads: dict, promoted: list = (), next_href: str = "") -> str:
+    next_link = f'<a data-testid="realty-pagination-next-link" href="{next_href}"></a>' if next_href else ""
+    data = {"props": {"initialState": {"listing": {"ads": ads, "vip": promoted}}}}
+    return f"""
+    <script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>
+    {next_link}
+    """
+
+
 class ParsePageTests(unittest.TestCase):
     def test_selects_contact_person_and_tracks_all_page_ids(self):
         html = listing_html("123", "Контактное лицо", 45000, 933) + listing_html("456", "Агентство", 78000, 840)
@@ -54,6 +74,57 @@ class ParsePageTests(unittest.TestCase):
             parse_page("<html><body>Page changed</body></html>")
 
 
+class KufarParsePageTests(unittest.TestCase):
+    def test_reads_the_feed_and_shows_ruble_prices_in_dollars(self):
+        html = kufar_page(
+            kufar_ad(101, "USD", "17000000", "51559300"),
+            kufar_ad(102, "BYR", "8407795", "25500000"),
+            next_href="/l/grodno/kupit/kvartiru?cur=USD&amp;size=30&amp;cursor=abc==",
+        )
+
+        contacts, prices, next_page = kufar.parse_page(html)
+
+        self.assertEqual(
+            contacts,
+            {"101": "https://re.kufar.by/vi/101", "102": "https://re.kufar.by/vi/102"},
+        )
+        self.assertEqual(prices, {"101": ("170 000 $", "170 000 $"), "102": ("255 000 Br", "≈ 84 078 $")})
+        self.assertEqual(next_page, "https://re.kufar.by/l/grodno/kupit/kvartiru?cur=USD&size=30&cursor=abc==")
+
+    def test_promoted_ads_are_not_reported_as_listings(self):
+        html = kufar_page(kufar_ad(101, "USD", "17000000", "51559300"), promoted=[kufar_ad(999, "USD", "9000000", "27296100")])
+
+        contacts, prices, next_page = kufar.parse_page(html)
+
+        self.assertEqual(contacts, {"101": "https://re.kufar.by/vi/101"})
+        self.assertEqual(prices, {"101": ("170 000 $", "170 000 $")})
+        self.assertIsNone(next_page)
+
+    def test_fails_when_page_contains_no_listings(self):
+        for html in ("<html><body>Page changed</body></html>", kufar_page()):
+            with self.assertRaises(ValueError):
+                kufar.parse_page(html)
+
+    def test_fetch_follows_the_site_next_page_links(self):
+        second = "https://re.kufar.by/l/grodno/kupit/kvartiru?cur=USD&cursor=ticket"
+        pages = {
+            kufar.PAGE_URL: kufar_page(kufar_ad(1, "USD", "1000000", "0"), next_href="/l/grodno/kupit/kvartiru?cur=USD&amp;cursor=ticket"),
+            second: kufar_page(kufar_ad(2, "USD", "2000000", "0")),
+        }
+        get = mock.patch.object(
+            kufar.httpx,
+            "get",
+            side_effect=lambda url, **kwargs: SimpleNamespace(text=pages[url], raise_for_status=lambda: None),
+        )
+
+        with get as http_get:
+            contacts, prices = kufar.fetch_listings()
+
+        self.assertEqual(sorted(contacts), ["1", "2"])
+        self.assertEqual(prices, {"1": ("10 000 $", "10 000 $"), "2": ("20 000 $", "20 000 $")})
+        self.assertEqual(http_get.call_count, 2)
+
+
 class MainTests(unittest.TestCase):
     def setUp(self) -> None:
         self.page = ""
@@ -71,6 +142,7 @@ class MainTests(unittest.TestCase):
             httpx_get,
             send_message,
             mock.patch.object(monitor, "refresh_subscribers", lambda: None),
+            mock.patch.object(kufar, "fetch_listings", lambda: ({}, {})),  # the page stub above is Realt's
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -172,6 +244,26 @@ class MainTests(unittest.TestCase):
                 "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/789/\nБыло: 60 000 $\nСтало: 55 000 $",
             ],
         )
+
+    def test_source_seen_for_the_first_time_is_recorded_without_notifications(self):
+        self.run_main(listing_html("123", "Агентство", 78000, 840))
+        feed = {"456": "https://re.kufar.by/vi/456"}
+        with mock.patch.object(kufar, "fetch_listings", lambda: (feed, {"456": ("255 000 Br", "≈ 84 078 $")})):
+            self.run_main(listing_html("123", "Агентство", 78000, 840))
+
+        self.assertEqual(self.sent, [])
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            rows = connection.execute("SELECT id, price, price_usd FROM seen WHERE id LIKE 'kufar:%'").fetchall()
+        self.assertEqual(rows, [("kufar:456", "255 000 Br", "≈ 84 078 $")])
+
+        feed["789"] = "https://re.kufar.by/vi/789"
+        # 456 keeps its ruble price while the dollar equivalent moves with the exchange rate
+        prices = {"456": ("255 000 Br", "≈ 84 001 $"), "789": ("170 000 $", "170 000 $")}
+        with mock.patch.object(kufar, "fetch_listings", lambda: (feed, prices)):
+            self.run_main(listing_html("123", "Агентство", 78000, 840))
+            self.run_main(listing_html("123", "Агентство", 78000, 840))
+
+        self.assertEqual(self.sent, ["Новое объявление\n170 000 $\nhttps://re.kufar.by/vi/789"])
 
 
 class SubscribersTests(unittest.TestCase):
