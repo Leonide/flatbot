@@ -114,7 +114,7 @@ class KufarParsePageTests(unittest.TestCase):
         get = mock.patch.object(
             kufar.httpx,
             "get",
-            side_effect=lambda url, **kwargs: SimpleNamespace(text=pages[url], raise_for_status=lambda: None),
+            side_effect=lambda url, **kwargs: httpx.Response(200, text=pages[url], request=httpx.Request("GET", url)),
         )
 
         with get as http_get:
@@ -123,6 +123,42 @@ class KufarParsePageTests(unittest.TestCase):
         self.assertEqual(sorted(contacts), ["1", "2"])
         self.assertEqual(prices, {"1": ("10 000 $", "10 000 $"), "2": ("20 000 $", "20 000 $")})
         self.assertEqual(http_get.call_count, 2)
+
+    def test_fetch_stops_after_configured_pages(self):
+        page = kufar_page(kufar_ad(1, "USD", "1000000", "0"), next_href="/l/grodno/kupit/kvartiru?cur=USD")
+        get = mock.patch.object(
+            kufar.httpx,
+            "get",
+            return_value=httpx.Response(200, text=page, request=httpx.Request("GET", kufar.PAGE_URL)),
+        )
+
+        with get as http_get:
+            kufar.fetch_listings()
+
+        self.assertEqual(http_get.call_count, kufar.PAGES)
+
+    def test_fetch_waits_out_a_rate_limit(self):
+        request = httpx.Request("GET", kufar.PAGE_URL)
+        page = httpx.Response(200, text=kufar_page(kufar_ad(1, "USD", "1000000", "0")), request=request)
+        limited = httpx.Response(429, text="Too Many Requests", request=request)
+        get = mock.patch.object(kufar.httpx, "get", side_effect=[limited, limited, page])
+        sleep = mock.patch.object(kufar.time, "sleep")
+
+        with get, sleep as waited:
+            contacts, _ = kufar.fetch_listings()
+
+        self.assertEqual(sorted(contacts), ["1"])
+        self.assertEqual([call.args[0] for call in waited.call_args_list], [0, 30, 60])
+
+    def test_fetch_gives_up_when_the_rate_limit_persists(self):
+        request = httpx.Request("GET", kufar.PAGE_URL)
+        get = mock.patch.object(kufar.httpx, "get", return_value=httpx.Response(429, text="Too Many Requests", request=request))
+        sleep = mock.patch.object(kufar.time, "sleep")
+
+        with get as http_get, sleep, self.assertRaises(httpx.HTTPStatusError):
+            kufar.fetch_listings()
+
+        self.assertEqual(http_get.call_count, 1 + len(kufar.RETRY_DELAYS))
 
 
 class MainTests(unittest.TestCase):
@@ -264,6 +300,21 @@ class MainTests(unittest.TestCase):
             self.run_main(listing_html("123", "Агентство", 78000, 840))
 
         self.assertEqual(self.sent, ["Новое объявление\n170 000 $\nhttps://re.kufar.by/vi/789"])
+
+    def test_failing_source_does_not_block_the_others(self):
+        self.run_main(listing_html("123", "Агентство", 78000, 840))
+        limited = httpx.HTTPStatusError("Too Many Requests", request=mock.Mock(), response=mock.Mock(status_code=429))
+        page = listing_html("123", "Агентство", 75000, 840) + listing_html("456", "Агентство", 255000, 933)
+        with mock.patch.object(kufar, "fetch_listings", side_effect=limited):
+            self.run_main(page)
+
+        self.assertEqual(
+            self.sent,
+            [
+                "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/",
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $",
+            ],
+        )
 
 
 class SubscribersTests(unittest.TestCase):

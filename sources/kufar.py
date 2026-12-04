@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from html import unescape
 from urllib.parse import urljoin
 
@@ -10,7 +11,8 @@ import httpx
 
 PREFIX = "kufar"
 PAGE_URL = "https://re.kufar.by/l/grodno/kupit/kvartiru?cur=USD"
-PAGES = 5  # the feed is ordered by publication date; five pages of 30 ads cover about a day
+PAGES = 2  # the feed is ordered by publication date; two pages of 30 ads cover 6+ hours with few requests, as Kufar rate-limits
+RETRY_DELAYS = (30, 60)  # seconds to wait before repeating a request that got 429; the limit clears within a minute or so
 NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 NEXT_LINK = re.compile(r'<a [^>]*data-testid="realty-pagination-next-link" href="([^"]+)"')
 CURRENCIES = {"USD": ("price_usd", "$"), "BYR": ("price_byn", "Br")}
@@ -25,7 +27,10 @@ def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], s
     new listings.
     """
     match = NEXT_DATA.search(html)
-    ads = json.loads(match.group(1))["props"]["initialState"]["listing"]["ads"] if match else []
+    try:
+        ads = json.loads(match.group(1))["props"]["initialState"]["listing"]["ads"] if match else []
+    except (KeyError, ValueError):  # neither the JSON nor its shape is the one the feed is embedded in
+        ads = []
     if not ads:
         raise ValueError("No listings found; the page structure may have changed")
 
@@ -73,11 +78,16 @@ def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
     prices: dict[str, tuple[str, str]] = {}
     url: str | None = PAGE_URL
     for _ in range(PAGES):
-        response = httpx.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Flatbot/1.0)"},
-            timeout=30,
-        )
+        # Kufar answers 429 without Retry-After to an address that asks too often; shared addresses like CI runners hit it regularly
+        for delay in (0, *RETRY_DELAYS):
+            time.sleep(delay)
+            response = httpx.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; Flatbot/1.0)"},
+                timeout=30,
+            )
+            if response.status_code != 429:
+                break
         response.raise_for_status()
         page_listings, page_prices, url = parse_page(response.text)
         contact_listings.update(page_listings)

@@ -148,7 +148,11 @@ def main() -> None:
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
     for source in SOURCES:
-        source_listings, source_prices = source.fetch_listings()
+        try:
+            source_listings, source_prices = source.fetch_listings()
+        except (httpx.HTTPError, ValueError) as error:  # a down, rate-limited or redesigned site must not block the others
+            print(f"{source.PREFIX} fetch failed: {error}")
+            continue
         contact_listings.update({f"{source.PREFIX}:{listing_id}": url for listing_id, url in source_listings.items()})
         prices.update({f"{source.PREFIX}:{listing_id}": price for listing_id, price in source_prices.items()})
 
