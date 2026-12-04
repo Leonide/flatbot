@@ -69,6 +69,15 @@ def send_message(token: str, chat_id: int, text: str) -> None:
         raise RuntimeError(f"Telegram rejected message to chat {chat_id}")
 
 
+def send_confirmation(token: str, chat_id: int, text: str) -> None:
+    # the chat is gone or blocked the bot; its command still counts as processed
+    try:
+        send_message(token, chat_id, text)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code not in (400, 403):
+            raise
+
+
 def send_telegram_message(listing_id: str, text: str) -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -113,13 +122,17 @@ def refresh_subscribers() -> None:
             if command == "/stop":
                 cursor = connection.execute("DELETE FROM users WHERE chat_id = ?", (message["chat"]["id"],))
                 if cursor.rowcount:
-                    send_message(token, message["chat"]["id"], "Подписка отменена.")
+                    send_confirmation(token, message["chat"]["id"], "Подписка отменена.")
                 continue
             if command != "/start":
                 continue
-            cursor = connection.execute("INSERT OR IGNORE INTO users (chat_id) VALUES (?)", (message["chat"]["id"],))
+            # reactivates a subscriber switched off by a failed send; an already active one leaves rowcount at 0
+            cursor = connection.execute(
+                "INSERT INTO users (chat_id) VALUES (?) ON CONFLICT(chat_id) DO UPDATE SET active = 1 WHERE users.active != 1",
+                (message["chat"]["id"],),
+            )
             if cursor.rowcount:
-                send_message(token, message["chat"]["id"], "✅ Подписка оформлена. Буду присылать новые объявления и изменения цен.")
+                send_confirmation(token, message["chat"]["id"], "✅ Подписка оформлена. Буду присылать новые объявления и изменения цен.")
         if max_update_id is not None:
             connection.execute(
                 "INSERT INTO meta (key, value) VALUES ('update_offset', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -128,7 +141,10 @@ def refresh_subscribers() -> None:
 
 
 def main() -> None:
-    refresh_subscribers()
+    try:
+        refresh_subscribers()
+    except httpx.HTTPError as error:  # a Telegram hiccup must not block the listing scan
+        print(f"Subscriber refresh failed: {error}")
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
     for source in SOURCES:
@@ -147,6 +163,8 @@ def main() -> None:
     for listing_id in new_contact_ids:
         price = f"\n{prices[listing_id][1]}" if listing_id in prices else ""
         send_telegram_message(listing_id, f"Новое объявление{price}\n{contact_listings[listing_id]}")
+        # recorded at once so that a failed send later in this run does not repeat this notification
+        save_state({listing_id: prices.get(listing_id)})
         print(f"Sent listing {listing_id}")
 
     new_prices = {
@@ -161,6 +179,7 @@ def main() -> None:
             listing_id,
             f"Изменилась цена\n{contact_listings[listing_id]}\nБыло: {previous_prices[listing_id][1]}\nСтало: {price[1]}",
         )
+        save_state({listing_id: price})
         print(f"Sent price change for listing {listing_id}")
 
     if new_contact_ids or new_prices:

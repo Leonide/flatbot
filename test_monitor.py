@@ -137,6 +137,42 @@ class MainTests(unittest.TestCase):
             ["Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $"],
         )
 
+    def test_unreachable_telegram_does_not_block_the_scan(self):
+        self.run_main(listing_html("123", "Агентство", 78000, 840))
+        unreachable = mock.patch.object(monitor, "refresh_subscribers", side_effect=httpx.ConnectError("timeout"))
+        with unreachable:
+            self.run_main(listing_html("123", "Агентство", 78000, 840) + listing_html("456", "Агентство", 255000, 933))
+
+        self.assertEqual(self.sent, ["Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/"])
+
+    def test_failed_send_does_not_repeat_delivered_notifications(self):
+        self.run_main(listing_html("123", "Агентство", 78000, 840) + listing_html("789", "Агентство", 60000, 840))
+        page = (
+            listing_html("123", "Агентство", 75000, 840)
+            + listing_html("789", "Агентство", 55000, 840)
+            + listing_html("456", "Агентство", 255000, 933)
+        )
+
+        def fail_on_second_price_change(listing_id, text):
+            if listing_id == "realt:789":
+                raise httpx.HTTPStatusError("Too Many Requests", request=mock.Mock(), response=mock.Mock(status_code=429))
+            self.sent.append(text)
+
+        with mock.patch.object(monitor, "send_telegram_message", side_effect=fail_on_second_price_change), self.assertRaises(
+            httpx.HTTPStatusError
+        ):
+            self.run_main(page)
+        self.run_main(page)
+
+        self.assertEqual(
+            self.sent,
+            [
+                "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/",
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $",
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/789/\nБыло: 60 000 $\nСтало: 55 000 $",
+            ],
+        )
+
 
 class SubscribersTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -244,6 +280,46 @@ class SubscribersTests(unittest.TestCase):
         )
         self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(777, 1)])
         self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("3",)])
+
+    def test_start_reactivates_deactivated_subscriber(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("INSERT INTO users VALUES (777, 0)")
+        update = {"update_id": 10, "message": {"text": "/start", "chat": {"id": 777}}}
+        get = mock.patch.object(
+            monitor.httpx,
+            "get",
+            return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": [update]}),
+        )
+        post = mock.Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True}))
+        with get, mock.patch.object(monitor.httpx, "post", post):
+            monitor.refresh_subscribers()
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(777, 1)])
+
+    def test_unreachable_chat_confirmation_does_not_block_other_updates(self):
+        updates = [
+            {"update_id": 1, "message": {"text": "/start", "chat": {"id": 777}}},
+            {"update_id": 2, "message": {"text": "/start", "chat": {"id": 888}}},
+        ]
+        get = mock.patch.object(
+            monitor.httpx,
+            "get",
+            return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": updates}),
+        )
+
+        def fake_post(url, json=None, timeout=None):
+            if json["chat_id"] == 777:
+                raise httpx.HTTPStatusError("blocked", request=mock.Mock(), response=mock.Mock(status_code=403))
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True})
+
+        post = mock.Mock(side_effect=fake_post)
+        with get, mock.patch.object(monitor.httpx, "post", post):
+            monitor.refresh_subscribers()
+
+        self.assertEqual([call.kwargs["json"]["chat_id"] for call in post.call_args_list], [777, 888])
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users ORDER BY chat_id"), [(777, 1), (888, 1)])
+        self.assertEqual(self.table_rows("SELECT value FROM meta WHERE key = 'update_offset'"), [("2",)])
 
     def test_stop_from_unknown_chat_is_silent(self):
         update = {"update_id": 5, "message": {"text": "/stop", "chat": {"id": 999}}}
