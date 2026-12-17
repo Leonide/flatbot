@@ -232,8 +232,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(
             self.sent,
             [
-                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $",
-                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/456/\nБыло: ≈ 85 000 $\nСтало: ≈ 80 645 $",
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $\n\n"
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/456/\nБыло: ≈ 85 000 $\nСтало: ≈ 80 645 $"
             ],
         )
 
@@ -274,33 +274,29 @@ class MainTests(unittest.TestCase):
 
         self.assertEqual(self.sent, ["Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/"])
 
-    def test_failed_send_does_not_repeat_delivered_notifications(self):
+    def test_failed_send_keeps_listings_for_the_next_scan(self):
         self.run_main(listing_html("123", "Агентство", 78000, 840) + listing_html("789", "Агентство", 60000, 840))
         page = (
             listing_html("123", "Агентство", 75000, 840)
             + listing_html("789", "Агентство", 55000, 840)
             + listing_html("456", "Агентство", 255000, 933)
         )
+        digest = (
+            "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/\n\n"
+            "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $\n\n"
+            "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/789/\nБыло: 60 000 $\nСтало: 55 000 $"
+        )
+        failed = mock.patch.object(
+            monitor,
+            "send_telegram_message",
+            side_effect=httpx.HTTPStatusError("Too Many Requests", request=mock.Mock(), response=mock.Mock(status_code=429)),
+        )
 
-        def fail_on_second_price_change(listing_id, text):
-            if listing_id == "realt:789":
-                raise httpx.HTTPStatusError("Too Many Requests", request=mock.Mock(), response=mock.Mock(status_code=429))
-            self.sent.append(text)
-
-        with mock.patch.object(monitor, "send_telegram_message", side_effect=fail_on_second_price_change), self.assertRaises(
-            httpx.HTTPStatusError
-        ):
+        with failed, self.assertRaises(httpx.HTTPStatusError):
             self.run_main(page)
         self.run_main(page)
 
-        self.assertEqual(
-            self.sent,
-            [
-                "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/",
-                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $",
-                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/789/\nБыло: 60 000 $\nСтало: 55 000 $",
-            ],
-        )
+        self.assertEqual(self.sent, [digest])
 
     def test_source_seen_for_the_first_time_is_recorded_without_notifications(self):
         self.run_main(listing_html("123", "Агентство", 78000, 840))
@@ -332,10 +328,24 @@ class MainTests(unittest.TestCase):
         self.assertEqual(
             self.sent,
             [
-                "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/",
-                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $",
+                "Новое объявление\n≈ 85 000 $\nhttps://realt.by/grodno-region/sale-flats/object/456/\n\n"
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $"
             ],
         )
+
+
+class SplitMessageTests(unittest.TestCase):
+    def test_long_message_is_split_between_listings(self):
+        entries = [f"Новое объявление\nhttps://realt.by/{i}" for i in range(500)]
+
+        parts = monitor.split_message("\n\n".join(entries))
+
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) <= 4096 for part in parts))
+        self.assertEqual([entry for part in parts for entry in part.split("\n\n")], entries)  # no listing is cut or lost
+
+    def test_single_listing_longer_than_the_limit_is_cut(self):
+        self.assertEqual(monitor.split_message("a" * 9000), ["a" * 4096, "a" * 4096, "a" * 808])
 
 
 class SubscribersTests(unittest.TestCase):
@@ -417,6 +427,46 @@ class SubscribersTests(unittest.TestCase):
         sent_to = [call.kwargs["json"]["chat_id"] for call in post.call_args_list]
         self.assertEqual(sent_to, [1, 3])
         self.assertEqual(self.table_rows("SELECT chat_id, active FROM users ORDER BY chat_id"), [(1, 1), (2, 0), (3, 0)])
+
+    def test_long_message_is_sent_in_parts(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("INSERT INTO users VALUES (777, 1)")
+        post = mock.Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True}))
+        sleep = mock.patch.object(monitor.time, "sleep")
+        text = "\n\n".join(f"Новое объявление\nhttps://realt.by/{i}" for i in range(500))
+
+        with sleep as waited, mock.patch.object(monitor.httpx, "post", post):
+            monitor.send_telegram_message("123", text)
+
+        texts = [call.kwargs["json"]["text"] for call in post.call_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertEqual("\n\n".join(texts), text)
+        self.assertTrue(all(len(part) <= 4096 for part in texts))
+        self.assertEqual([call.args[0] for call in waited.call_args_list], [1] * (len(texts) - 1))  # a pause between parts
+
+    def test_single_part_is_sent_without_a_pause(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("INSERT INTO users VALUES (777, 1)")
+        post = mock.Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True}))
+        sleep = mock.patch.object(monitor.time, "sleep")
+
+        with sleep as waited, mock.patch.object(monitor.httpx, "post", post):
+            monitor.send_telegram_message("123", "Тест")
+
+        self.assertEqual(post.call_count, 1)
+        waited.assert_not_called()
+
+    def test_blocked_chat_gets_no_further_parts(self):
+        with sqlite3.connect(monitor.STATE_PATH) as connection:
+            connection.execute("INSERT INTO users VALUES (777, 1)")
+        blocked = httpx.HTTPStatusError("blocked", request=mock.Mock(), response=mock.Mock(status_code=403))
+        post = mock.Mock(side_effect=blocked)
+
+        with mock.patch.object(monitor.httpx, "post", post):
+            monitor.send_telegram_message("123", "a" * 4096 + "\n\n" + "b")
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(self.table_rows("SELECT chat_id, active FROM users"), [(777, 0)])
 
     def test_stop_unsubscribes_and_allows_resubscribing(self):
         updates = [

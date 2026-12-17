@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 import httpx
@@ -78,6 +79,21 @@ def send_confirmation(token: str, chat_id: int, text: str) -> None:
             raise
 
 
+def split_message(text: str, limit: int = 4096) -> list[str]:
+    # Telegram caps a message at 4096 characters; listings are kept whole and split apart on the blank line between them
+    separator = "\n\n"
+    parts: list[str] = []
+    for entry in text.split(separator):
+        while len(entry) > limit:  # a single listing longer than a whole message is cut where it must be
+            parts.append(entry[:limit])
+            entry = entry[limit:]
+        if parts and len(parts[-1]) + len(separator) + len(entry) <= limit:
+            parts[-1] += separator + entry
+        else:
+            parts.append(entry)
+    return parts
+
+
 def send_telegram_message(listing_id: str, text: str) -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -89,15 +105,18 @@ def send_telegram_message(listing_id: str, text: str) -> None:
         raise RuntimeError("No subscribers in users table")
 
     for chat_id in chat_ids:
-        try:
-            send_message(token, chat_id, text)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code in (400, 403):
-                # user blocked the bot or the chat is gone; stop notifying them
-                with sqlite3.connect(STATE_PATH) as connection:
-                    connection.execute("UPDATE users SET active = 0 WHERE chat_id = ?", (chat_id,))
-                continue
-            raise
+        for number, part in enumerate(split_message(text)):
+            if number:
+                time.sleep(1)  # Telegram allows about one message per second in a chat
+            try:
+                send_message(token, chat_id, part)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code in (400, 403):
+                    # user blocked the bot or the chat is gone; stop notifying them
+                    with sqlite3.connect(STATE_PATH) as connection:
+                        connection.execute("UPDATE users SET active = 0 WHERE chat_id = ?", (chat_id,))
+                    break
+                raise
 
 
 def refresh_subscribers() -> None:
@@ -174,13 +193,11 @@ def main() -> None:
         print(f"Initial scan complete for {', '.join(sorted(new_sources))}; recorded {len(first_scan)} listings without notifications")
 
     new_contact_ids = sorted(set(contact_listings) - set(previous_prices))
+    notifications: list[str] = []
     for listing_id in new_contact_ids:
         price = f"\n{prices[listing_id][1]}" if listing_id in prices else ""
         floor = f"\nЭтаж: {floors[listing_id]}" if listing_id in floors else ""
-        send_telegram_message(listing_id, f"Новое объявление{price}{floor}\n{contact_listings[listing_id]}")
-        # recorded at once so that a failed send later in this run does not repeat this notification
-        save_state({listing_id: prices.get(listing_id)})
-        print(f"Sent listing {listing_id}")
+        notifications.append(f"Новое объявление{price}{floor}\n{contact_listings[listing_id]}")
 
     new_prices = {
         listing_id: prices[listing_id]
@@ -190,13 +207,12 @@ def main() -> None:
     }
     price_changes = {i: p for i, p in new_prices.items() if previous_prices.get(i) is not None}
     for listing_id, price in sorted(price_changes.items()):
-        send_telegram_message(
-            listing_id,
-            f"Изменилась цена\n{contact_listings[listing_id]}\nБыло: {previous_prices[listing_id][1]}\nСтало: {price[1]}",
+        notifications.append(
+            f"Изменилась цена\n{contact_listings[listing_id]}\nБыло: {previous_prices[listing_id][1]}\nСтало: {price[1]}"
         )
-        save_state({listing_id: price})
-        print(f"Sent price change for listing {listing_id}")
 
+    if notifications:
+        send_telegram_message("", "\n\n".join(notifications))
     if new_contact_ids or new_prices:
         save_state(dict.fromkeys(new_contact_ids) | new_prices)
     print(f"Scan complete; sent {len(new_contact_ids)} notification(s), {len(price_changes)} price change(s)")
