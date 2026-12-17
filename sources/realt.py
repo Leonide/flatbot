@@ -16,16 +16,16 @@ CODE = re.compile(r'"code":(\d+)')
 USD_PRICE = re.compile(r'"priceRates":\{[^}]*"840":(\d+)')
 STOREY = re.compile(r'"storeys":(\d+),"storey":(\d+)')  # the building's storeys come before the apartment's floor
 ADDRESS = re.compile(r'"address":"([^"]+)"')
+AREA = re.compile(r'"areaTotal":(\d+(?:\.\d+)?)')
 CURRENCY_SYMBOLS = {840: "$", 933: "Br"}
 
 
-def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str], dict[str, str]]:
+def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, dict[str, str]]]:
     soup = BeautifulSoup(html, "html.parser")
     contact_listings: dict[str, str] = {}
     page_ids: set[str] = set()
     prices = parse_prices(html)
-    floors = parse_floors(html)
-    addresses = parse_addresses(html)
+    attributes = parse_attributes(html)
 
     for link in soup.find_all("a", href=OBJECT_PATH):
         match = OBJECT_PATH.search(link["href"])
@@ -39,7 +39,7 @@ def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], d
     if not page_ids:
         raise ValueError("No listings found; the page structure may have changed")
 
-    return contact_listings, {i: p for i, p in prices.items() if i in page_ids}, {i: f for i, f in floors.items() if i in page_ids}, {i: a for i, a in addresses.items() if i in page_ids}
+    return contact_listings, {i: p for i, p in prices.items() if i in page_ids}, {i: a for i, a in attributes.items() if i in page_ids}
 
 
 def parse_prices(html: str) -> dict[str, tuple[str, str]]:
@@ -97,11 +97,33 @@ def parse_addresses(html: str) -> dict[str, str]:
     return addresses
 
 
-def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str], dict[str, str]]:
+def parse_areas(html: str) -> dict[str, str]:
+    """The apartment's total area in square metres, for the records that have one.
+
+    A record's areaTotal follows its price and precedes its code, like its storeys.
+    """
+    areas: dict[str, str] = {}
+    for match in PRICE.finditer(html):
+        code = CODE.search(html, match.end())
+        area = AREA.search(html, match.end(), code.end()) if code else None
+        if area:
+            areas[code.group(1)] = area.group(1)
+    return areas
+
+
+def parse_attributes(html: str) -> dict[str, dict[str, str]]:
+    """The area, floor and address of each listing record that has them, by ID as {name: value}."""
+    attributes: dict[str, dict[str, str]] = {}
+    for name, values in (("area", parse_areas(html)), ("floor", parse_floors(html)), ("address", parse_addresses(html))):
+        for listing_id, value in values.items():
+            attributes.setdefault(listing_id, {})[name] = value
+    return attributes
+
+
+def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, dict[str, str]]]:
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
-    floors: dict[str, str] = {}
-    addresses: dict[str, str] = {}
+    attributes: dict[str, dict[str, str]] = {}
     for url in PAGE_URLS:
         response = httpx.get(
             url,
@@ -109,9 +131,8 @@ def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[s
             timeout=30,
         )
         response.raise_for_status()
-        page_listings, page_prices, page_floors, page_addresses = parse_page(response.text)
+        page_listings, page_prices, page_attributes = parse_page(response.text)
         contact_listings.update(page_listings)
         prices.update(page_prices)
-        floors.update(page_floors)
-        addresses.update(page_addresses)
-    return contact_listings, prices, floors, addresses
+        attributes.update(page_attributes)
+    return contact_listings, prices, attributes

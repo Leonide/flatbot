@@ -18,8 +18,8 @@ NEXT_LINK = re.compile(r'<a [^>]*data-testid="realty-pagination-next-link" href=
 CURRENCIES = {"USD": ("price_usd", "$"), "BYR": ("price_byn", "Br")}
 
 
-def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str], dict[str, str], str | None]:
-    """Listings, prices, floors as "x/n", addresses, and the URL of the next page, which is None on the last one.
+def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, dict[str, str]], str | None]:
+    """Listings, prices, attributes by ID as {name: value}, and the URL of the next page, which is None on the last one.
 
     The server embeds the feed in the page's __NEXT_DATA__ JSON. Pages are
     cursor-based, so each page names the next one. listing.vip is skipped: it is
@@ -36,24 +36,20 @@ def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], d
 
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
-    floors: dict[str, str] = {}
-    addresses: dict[str, str] = {}
+    attributes: dict[str, dict[str, str]] = {}
     for ad in ads:
         listing_id = str(ad["ad_id"])
         contact_listings[listing_id] = ad["ad_link"]
         price = parse_price(ad)
         if price is not None:
             prices[listing_id] = price
-        floor = parse_floor(ad)
-        if floor is not None:
-            floors[listing_id] = floor
-        address = parse_address(ad)
-        if address is not None:
-            addresses[listing_id] = address
+        ad_attributes = parse_attributes(ad)
+        if ad_attributes:
+            attributes[listing_id] = ad_attributes
 
     next_link = NEXT_LINK.search(html)
     next_page = urljoin(PAGE_URL, unescape(next_link.group(1))) if next_link else None
-    return contact_listings, prices, floors, addresses, next_page
+    return contact_listings, prices, attributes, next_page
 
 
 def parse_floor(ad: dict) -> str | None:
@@ -74,6 +70,21 @@ def parse_address(ad: dict) -> str | None:
     seller's name, and is kept in v rather than in the vl list of ad parameters.
     """
     return next((p["v"] for p in ad.get("account_parameters", []) if p.get("p") == "address" and p.get("v")), None)
+
+
+def parse_area(ad: dict) -> str | None:
+    """The apartment's total area in square metres as the seller stated it; None unless the seller set one.
+
+    The size is an ad parameter like the floor, but a number typed in by the
+    seller rather than a chosen option, so it is kept in v and vl is empty.
+    """
+    return next((str(p["v"]) for p in ad.get("ad_parameters", []) if p.get("p") == "size" and p.get("v")), None)
+
+
+def parse_attributes(ad: dict) -> dict[str, str]:
+    """The attributes the ad tells, as {name: value}; the area, floor and address are each left out when missing."""
+    values = {"area": parse_area(ad), "floor": parse_floor(ad), "address": parse_address(ad)}
+    return {name: value for name, value in values.items() if value is not None}
 
 
 def parse_price(ad: dict) -> tuple[str, str] | None:
@@ -101,11 +112,10 @@ def format_price(minor: str, symbol: str) -> str:
     return f"{whole:,}".replace(",", " ") + (f",{cents:02d}" if cents else "") + f" {symbol}"
 
 
-def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str], dict[str, str]]:
+def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, dict[str, str]]]:
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
-    floors: dict[str, str] = {}
-    addresses: dict[str, str] = {}
+    attributes: dict[str, dict[str, str]] = {}
     url: str | None = PAGE_URL
     for _ in range(PAGES):
         # Kufar answers 429 without Retry-After to an address that asks too often; shared addresses like CI runners hit it regularly
@@ -119,11 +129,10 @@ def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[s
             if response.status_code != 429:
                 break
         response.raise_for_status()
-        page_listings, page_prices, page_floors, page_addresses, url = parse_page(response.text)
+        page_listings, page_prices, page_attributes, url = parse_page(response.text)
         contact_listings.update(page_listings)
         prices.update(page_prices)
-        floors.update(page_floors)
-        addresses.update(page_addresses)
+        attributes.update(page_attributes)
         if url is None:
             break
-    return contact_listings, prices, floors, addresses
+    return contact_listings, prices, attributes
