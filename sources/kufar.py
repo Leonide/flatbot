@@ -18,8 +18,8 @@ NEXT_LINK = re.compile(r'<a [^>]*data-testid="realty-pagination-next-link" href=
 CURRENCIES = {"USD": ("price_usd", "$"), "BYR": ("price_byn", "Br")}
 
 
-def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], str | None]:
-    """Listings, prices, and the URL of the next page, which is None on the last one.
+def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str], str | None]:
+    """Listings, prices, floors as "x/n", and the URL of the next page, which is None on the last one.
 
     The server embeds the feed in the page's __NEXT_DATA__ JSON. Pages are
     cursor-based, so each page names the next one. listing.vip is skipped: it is
@@ -36,16 +36,31 @@ def parse_page(html: str) -> tuple[dict[str, str], dict[str, tuple[str, str]], s
 
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
+    floors: dict[str, str] = {}
     for ad in ads:
         listing_id = str(ad["ad_id"])
         contact_listings[listing_id] = ad["ad_link"]
         price = parse_price(ad)
         if price is not None:
             prices[listing_id] = price
+        floor = parse_floor(ad)
+        if floor is not None:
+            floors[listing_id] = floor
 
     next_link = NEXT_LINK.search(html)
     next_page = urljoin(PAGE_URL, unescape(next_link.group(1))) if next_link else None
-    return contact_listings, prices, next_page
+    return contact_listings, prices, floors, next_page
+
+
+def parse_floor(ad: dict) -> str | None:
+    """The apartment's floor out of the building's storeys as "x/n"; None unless the seller set both.
+
+    An ad's parameters each carry their chosen option in vl, a list with that single value.
+    """
+    values = {p["p"]: p["vl"][0] for p in ad.get("ad_parameters", []) if len(p.get("vl") or []) == 1}
+    if "floor" in values and "re_number_floors" in values:
+        return f"{values['floor']}/{values['re_number_floors']}"
+    return None
 
 
 def parse_price(ad: dict) -> tuple[str, str] | None:
@@ -73,9 +88,10 @@ def format_price(minor: str, symbol: str) -> str:
     return f"{whole:,}".replace(",", " ") + (f",{cents:02d}" if cents else "") + f" {symbol}"
 
 
-def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str]]:
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
+    floors: dict[str, str] = {}
     url: str | None = PAGE_URL
     for _ in range(PAGES):
         # Kufar answers 429 without Retry-After to an address that asks too often; shared addresses like CI runners hit it regularly
@@ -89,9 +105,10 @@ def fetch_listings() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
             if response.status_code != 429:
                 break
         response.raise_for_status()
-        page_listings, page_prices, url = parse_page(response.text)
+        page_listings, page_prices, page_floors, url = parse_page(response.text)
         contact_listings.update(page_listings)
         prices.update(page_prices)
+        floors.update(page_floors)
         if url is None:
             break
-    return contact_listings, prices
+    return contact_listings, prices, floors

@@ -10,7 +10,7 @@ from sources import kufar, realt
 
 
 STATE_PATH = Path(__file__).with_name("seen_ids.db")
-# Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID)
+# Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID, floors by ID as "x/n")
 SOURCES = [realt, kufar]
 
 
@@ -147,14 +147,16 @@ def main() -> None:
         print(f"Subscriber refresh failed: {error}")
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
+    floors: dict[str, str] = {}
     for source in SOURCES:
         try:
-            source_listings, source_prices = source.fetch_listings()
+            source_listings, source_prices, source_floors = source.fetch_listings()
         except (httpx.HTTPError, ValueError) as error:  # a down, rate-limited or redesigned site must not block the others
             print(f"{source.PREFIX} fetch failed: {error}")
             continue
         contact_listings.update({f"{source.PREFIX}:{listing_id}": url for listing_id, url in source_listings.items()})
         prices.update({f"{source.PREFIX}:{listing_id}": price for listing_id, price in source_prices.items()})
+        floors.update({f"{source.PREFIX}:{listing_id}": floor for listing_id, floor in source_floors.items()})
 
     previous_prices, has_prices = load_state()
 
@@ -174,7 +176,8 @@ def main() -> None:
     new_contact_ids = sorted(set(contact_listings) - set(previous_prices))
     for listing_id in new_contact_ids:
         price = f"\n{prices[listing_id][1]}" if listing_id in prices else ""
-        send_telegram_message(listing_id, f"Новое объявление{price}\n{contact_listings[listing_id]}")
+        floor = f"\nЭтаж: {floors[listing_id]}" if listing_id in floors else ""
+        send_telegram_message(listing_id, f"Новое объявление{price}{floor}\n{contact_listings[listing_id]}")
         # recorded at once so that a failed send later in this run does not repeat this notification
         save_state({listing_id: prices.get(listing_id)})
         print(f"Sent listing {listing_id}")
