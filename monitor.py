@@ -11,7 +11,7 @@ from sources import kufar, realt
 
 
 STATE_PATH = Path(__file__).with_name("seen_ids.db")
-# Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID, floors by ID as "x/n")
+# Each source is a module with a PREFIX and fetch_listings() returning (listing URLs by ID, prices by ID, floors by ID as "x/n", addresses by ID)
 SOURCES = [realt, kufar]
 
 
@@ -167,15 +167,17 @@ def main() -> None:
     contact_listings: dict[str, str] = {}
     prices: dict[str, tuple[str, str]] = {}
     floors: dict[str, str] = {}
+    addresses: dict[str, str] = {}
     for source in SOURCES:
         try:
-            source_listings, source_prices, source_floors = source.fetch_listings()
+            source_listings, source_prices, source_floors, source_addresses = source.fetch_listings()
         except (httpx.HTTPError, ValueError) as error:  # a down, rate-limited or redesigned site must not block the others
             print(f"{source.PREFIX} fetch failed: {error}")
             continue
         contact_listings.update({f"{source.PREFIX}:{listing_id}": url for listing_id, url in source_listings.items()})
         prices.update({f"{source.PREFIX}:{listing_id}": price for listing_id, price in source_prices.items()})
         floors.update({f"{source.PREFIX}:{listing_id}": floor for listing_id, floor in source_floors.items()})
+        addresses.update({f"{source.PREFIX}:{listing_id}": address for listing_id, address in source_addresses.items()})
 
     previous_prices, has_prices = load_state()
 
@@ -197,7 +199,8 @@ def main() -> None:
     for listing_id in new_contact_ids:
         price = f"\n{prices[listing_id][1]}" if listing_id in prices else ""
         floor = f"\nЭтаж: {floors[listing_id]}" if listing_id in floors else ""
-        notifications.append(f"Новое объявление{price}{floor}\n{contact_listings[listing_id]}")
+        address = f"\nАдрес: {addresses[listing_id]}" if listing_id in addresses else ""
+        notifications.append(f"Новое объявление{price}{floor}{address}\n{contact_listings[listing_id]}")
 
     new_prices = {
         listing_id: prices[listing_id]
