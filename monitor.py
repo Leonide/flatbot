@@ -210,8 +210,12 @@ def main() -> None:
     }
     price_changes = {i: p for i, p in new_prices.items() if previous_prices.get(i) is not None}
     for listing_id, price in sorted(price_changes.items()):
+        listing_attributes = attributes.get(listing_id, {})
+        area = f"\nПлощадь: {listing_attributes['area']} м²" if "area" in listing_attributes else ""
+        floor = f"\nЭтаж: {listing_attributes['floor']}" if "floor" in listing_attributes else ""
+        address = f"\nАдрес: {listing_attributes['address']}" if "address" in listing_attributes else ""
         notifications.append(
-            f"Изменилась цена\n{contact_listings[listing_id]}\nБыло: {previous_prices[listing_id][1]}\nСтало: {price[1]}"
+            f"Изменилась цена\n{contact_listings[listing_id]}\nБыло: {previous_prices[listing_id][1]}\nСтало: {price[1]}{area}{floor}{address}"
         )
 
     if notifications:

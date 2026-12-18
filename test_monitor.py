@@ -298,6 +298,18 @@ class MainTests(unittest.TestCase):
             ],
         )
 
+    def test_price_change_reports_floor_address_and_area(self):
+        self.run_main(listing_html("123", "Агентство", 78000, 840, floor=(4, 9), address="Гродно Кабяка ул. 4 2", area="63.5"))
+        self.run_main(listing_html("123", "Агентство", 75000, 840, floor=(4, 9), address="Гродно Кабяка ул. 4 2", area="63.5"))
+
+        self.assertEqual(
+            self.sent,
+            [
+                "Изменилась цена\nhttps://realt.by/grodno-region/sale-flats/object/123/\nБыло: 78 000 $\nСтало: 75 000 $\n"
+                "Площадь: 63.5 м²\nЭтаж: 4/9\nАдрес: Гродно Кабяка ул. 4 2"
+            ],
+        )
+
     def test_prices_recorded_before_format_change_do_not_notify(self):
         with sqlite3.connect(monitor.STATE_PATH) as connection:
             connection.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, price TEXT)")
